@@ -1790,6 +1790,7 @@ body.ql-launcher-on #sidebarToggle { visibility: hidden; }
         <div class="nav-child" data-slx-nav onclick="navigate('sales-orders')"><span class="child-icon">📝</span> Sales Orders</div>
         <div class="nav-child" onclick="navigate('invoices')"><span class="child-icon">🧾</span> Invoices</div>
         <div class="nav-child" data-slx-nav onclick="navigate('shipments')"><span class="child-icon">📤</span> Customer Items Shipment</div>
+        <div class="nav-child" data-slx-nav onclick="navigate('return-orders')"><span class="child-icon">↩</span> Return Orders</div>
         <div class="nav-child" onclick="navigate('installments')"><span class="child-icon">📆</span> Installments<span class="nav-badge" id="bdg-inst-overdue" style="margin-left:auto;background:var(--red);color:#fff;font-size:10px;font-weight:700;padding:1px 6px;border-radius:9px"></span></div>
         <div class="nav-child" onclick="navigate('credit-notes')"><span class="child-icon">↩️</span> Credit Note</div>
         <div class="nav-child" onclick="navigate('customer-receipts')"><span class="child-icon">💳</span> Customer Receipt</div>
@@ -7964,6 +7965,7 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
    §7.1 switch + GRNI · §7.2 lot settings · §7.3 item card · §7.4 FEFO/reservation
    §7.5 SO · §7.6 CIS · §7.7 VIR · §7.8 PO · §7.9 Bill · §7.10 other documents
    §8 journals · §9 Product Health Check · §10 reports
+   Revision 2026-12-01: §7.11 Return Order · §7.12 revenue matching (ship first / invoice first)
 ══════════════════════════════════════════════════════════════════════ */
 (function(){
   const TODAY = '2026-11-01';
@@ -7987,13 +7989,14 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
   /* ─── seed data ─── */
   function seed() {
     const S = {
-      enabled:false, locked:false,
+      enabled:false, locked:false, accrued:'', unearned:'',
       perm:{override:false, health:true},
       lot:{mode:'auto', prefix:'LOT-', next:124, expiry:true},
       num:{
         so: {mode:'locked', prefix:'SO-2026-',  next:3, notes:'Thank you for your order.', terms:'Delivery within 3 working days.', email:true, wf:'', header:'', footer:'', cols:{sku:true, lot:false, vat:true, discount:true}},
         cis:{mode:'locked', prefix:'CIS-2026-', next:1, wf:'', header:'', footer:'', cols:{sku:true, lot:true, expiry:true, location:true}},
-        vir:{mode:'locked', prefix:'VIR-2026-', next:1, wf:'', header:'', footer:'', cols:{sku:true, lot:true, expiry:true, category:true}}
+        vir:{mode:'locked', prefix:'VIR-2026-', next:1, wf:'', header:'', footer:'', cols:{sku:true, lot:true, expiry:true, category:true}},
+        ro: {mode:'locked', prefix:'RO-2026-',  next:1, wf:'', header:'', footer:'', cols:{sku:true, lot:true, expiry:true, reason:true}}
       },
       accts:[
         {code:'2150', name:'GRNI — Goods Received Not Invoiced', type:'Liability'},
@@ -8001,6 +8004,10 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
         {code:'2100', name:'Accounts Payable', type:'Liability'},
         {code:'2300', name:'VAT Payable', type:'Liability'},
         {code:'1310', name:'Inventory', type:'Asset'},
+        {code:'1240', name:'Accrued Revenue', type:'Asset'},
+        {code:'1245', name:'Unbilled Receivables', type:'Asset'},
+        {code:'2410', name:'Unearned Revenue', type:'Liability'},
+        {code:'2415', name:'Customer Advances', type:'Liability'},
         {code:'5000', name:'Cost of Goods Sold', type:'Expense'}
       ],
       locs:[
@@ -8044,13 +8051,13 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
         {no:'SO-2026-002', customer:'Riyadh Medical Center', addr:'Olaya St, Riyadh',     cur:'SAR', date:'2026-10-31', terms:'Net 30', loc:'MAIN', desc:'Clinic restock', status:'Draft',
           lines:[{item:'PAR', desc:'', qty:20, price:18, disc:0, dt:'%', incl:false, del:0, inv:0, rev:0, project:''}]}
       ],
-      cis:[], virs:[], invs:[], cns:[], rets:[], trs:[], adjs:[], je:[], jeNext:49,
+      cis:[], virs:[], invs:[], cns:[], rets:[], trs:[], adjs:[], ros:[], rev:{}, je:[], jeNext:49,
       invNext:30, cnNext:5, retNext:1, trNext:8, adjNext:9, doNext:19,
       dos:[
         {no:'DO-2026-018', customer:'Al-Noor Trading Co.',  src:'INV2026-018', srcType:'Invoice', date:'2026-06-18', status:'Pending'},
         {no:'DO-2026-017', customer:'Jeddah Fashion House', src:'INV2026-015', srcType:'Invoice', date:'2026-06-15', status:'Delivered'}
       ],
-      ui:{stab:'inv', rtab:'expiry', virSel:{}, hcLoc:'ALL', rLoc:'ALL', rStatus:'ALL', rLot:'', tFrom:'2026-10-01', tTo:'2026-12-31', tOpen:{}, tLotOnly:false}
+      ui:{svTab:'acc', svCust:'ALL', stab:'inv', rtab:'expiry', virSel:{}, hcLoc:'ALL', rLoc:'ALL', rStatus:'ALL', rLot:'', tFrom:'2026-10-01', tTo:'2026-12-31', tOpen:{}, tLotOnly:false}
     };
     // lots with history (received → partly sold) so the reports have something to show
     const L = (item, no, exp, vendor, created, recv, sold) => {
@@ -8083,13 +8090,14 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
   const INV = no => S.invs.find(i => i.no === no);
   const VIR = no => S.virs.find(v => v.no === no);
   const CIS = no => S.cis.find(c => c.no === no);
+  const RO  = no => S.ros.find(r => r.no === no);
   const tracked = it => S.enabled && IT(it)?.track;
 
   /* ─── quantities (§7.4 FR-4.3) ─── */
   const lotQty = (l, loc) => l.qty[loc] || 0;
   const onHand = (it, loc) => S.lots.filter(l => l.item === it).reduce((s, l) => s + lotQty(l, loc), 0) + (S.plain[it + '|' + loc] || 0);
   const onHandAll = it => S.locs.reduce((s, l) => s + onHand(it, l.id), 0);
-  const soRemaining = l => Math.max(0, l.qty - l.del - l.rev);
+  const soRemaining = l => Math.max(0, l.qty - l.del + (l.repl || 0) - l.rev);
   const reserved = (it, loc) => !S.enabled ? 0 : S.sos.filter(s => s.status === 'Approved' && s.loc === loc)
     .reduce((t, s) => t + s.lines.filter(l => l.item === it).reduce((a, l) => a + soRemaining(l), 0), 0);
   const reservedAll = it => S.locs.reduce((s, l) => s + reserved(it, l.id), 0);
@@ -8238,6 +8246,58 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
   const vendOpts = sel => S.vendors.map(v => `<option${v === sel ? ' selected' : ''}>${esc(v)}</option>`).join('');
   const offState = what => `<div class="slx-off"><h3>${what} is not enabled</h3><p>Turn on <b>Enable Shipments, Receipts &amp; Lot/Expiry tracking</b> in Settings → Inventory &amp; Lots to use this screen.</p><button class="btn btn-primary" onclick="navigate('settings-inventory')">Open Inventory Settings</button></div>`;
 
+  /* ══════════ REVENUE MATCHING (§7.12) ══════════
+     One record per SO line (or Deliver-later / unlinked invoice line):
+       acc — shipped, not invoiced (Accrued Revenue, at SO net price)
+       une — invoiced, not shipped or returned (Unearned Revenue, at invoice net price)
+       mat — shipped and invoiced (revenue recognized, at invoice net price)
+       ck  — units credited while the customer kept the goods (Credit Note already reduced revenue)  */
+  const SALES = '4000 · Sales Revenue';
+  const accLbl = code => { const a = ACC(code); return a ? a.code + ' · ' + a.name : '—'; };
+  const ACCRUED = () => accLbl(S.accrued), UNEARNED = () => accLbl(S.unearned);
+  const revKey = (type, no, x) => type + ':' + no + ':' + x;
+  function rv(key, meta) {
+    if (!S.rev[key]) S.rev[key] = Object.assign({acc:{q:0, v:0}, une:{q:0, v:0}, mat:{q:0, v:0}, ck:0, accDate:''}, meta || {});
+    return S.rev[key];
+  }
+  const take = (b, q) => { const v = b.q > 0 ? b.v * q / b.q : 0; b.q -= q; b.v -= v; if (b.q < 1e-9) { b.q = 0; b.v = 0; } return v; };
+  const unitNet = l => l.qty ? calc(l).tbv / l.qty : 0;   // net of discount, before VAT
+  // Shipment of q units: invoice-first units release Unearned, ship-first units go to Accrued at the SO price
+  function revShip(r, q, soPrice, date) {
+    const out = {une:0, acc:0}, u = Math.min(q, r.une.q);
+    if (u > 0) { out.une = take(r.une, u); r.mat.q += u; r.mat.v += out.une; }
+    const rest = q - u;
+    if (rest > 0) { if (!r.acc.q) r.accDate = date; out.acc = rest * soPrice; r.acc.q += rest; r.acc.v += out.acc; }
+    return out;
+  }
+  // Invoice of q units at p: ship-first units clear Accrued (+ price difference), invoice-first units go to Unearned
+  function revInvoice(r, q, p) {
+    const out = {acc:0, diff:0, une:0}, u = Math.min(q, r.acc.q);
+    if (u > 0) { out.acc = take(r.acc, u); out.diff = u * p - out.acc; r.mat.q += u; r.mat.v += u * p; }
+    const rest = q - u;
+    if (rest > 0) { out.une = rest * p; r.une.q += rest; r.une.v += out.une; }
+    return out;
+  }
+  // Return of q units (FR-11.6): credited units first (no revenue), then never-invoiced, then still-invoiced
+  function revReturn(r, q) {
+    const out = {ck:0, acc:0, une:0};
+    const c = Math.min(q, r.ck); r.ck -= c; out.ck = c; q -= c;
+    const a = Math.min(q, r.acc.q); if (a > 0) { out.acc = take(r.acc, a); q -= a; }
+    const m = Math.min(q, r.mat.q); if (m > 0) { const v = take(r.mat, m); out.une = v; r.une.q += m; r.une.v += v; }
+    return out;
+  }
+  // Credit Note amount A (net) (FR-11.7): open Unearned first, remainder to Sales Revenue
+  function revCredit(r, A) {
+    const out = {une:0, sales:0}, u = Math.min(A, r.une.v);
+    if (u > 0) { const q = r.une.v > 0 ? r.une.q * u / r.une.v : 0; r.une.q -= q; r.une.v -= u; if (r.une.v < 0.005) { r.une.q = 0; r.une.v = 0; } out.une = u; }
+    out.sales = A - u;
+    if (out.sales > 0 && r.mat.q > 0) { const p = r.mat.v / r.mat.q, k = Math.min(r.mat.q, out.sales / p); take(r.mat, k); r.ck += k; }
+    return out;
+  }
+  // VAT reminder (FR-6.7): ship-first quantity still open on the 10th of the month after the movement date
+  const vatDue = d => { if (!d) return false; const x = new Date(d + 'T00:00:00'); x.setMonth(x.getMonth() + 1, 10); return TODAY >= iso(x); };
+  const vatChip = '<span class="slx-chip exp">VAT invoice due by the 15th</span>';
+
   /* ══════════ SETTINGS (§7.1, §7.2, FR-5.1, FR-6.1, FR-7.1) ══════════ */
   function missingGRNI() { return S.locs.filter(l => !ACC(l.grni)); }
   function renderSettings() {
@@ -8251,9 +8311,14 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
         <label class="slx-sw"><input type="checkbox" ${S.enabled ? 'checked' : ''} ${S.locked ? 'disabled' : ''} onchange="SLX.toggleFeature(this.checked)">
           <div><div style="font-weight:700">Enable Shipments, Receipts &amp; Lot/Expiry tracking
             <span class="slx-tip" data-tip="Activates Customer Items Shipment and Vendor Items Receipt documents, and lot number and expiry date tracking.">?</span></div>
-          <div class="slx-hint">Off by default. Turning it on requires a GRNI (Clearing) account on every location.</div>
+          <div class="slx-hint">Off by default. Turning it on requires a GRNI (Clearing) account on every location and the two revenue clearing accounts below.</div>
           ${S.locked ? '<div class="slx-hint" style="color:var(--amber);font-weight:600">🔒 Cannot be turned off after Shipments or Receipts have been approved.</div>' : ''}</div></label>
         ${!S.enabled && miss.length ? `<div class="slx-warn" style="margin-top:12px">These locations have no GRNI account yet: ${miss.map(l => `<span class="slx-link" onclick="SLX.editLoc('${l.id}')">${esc(l.name)}</span>`).join(', ')}</div>` : ''}
+        <div class="slx-sec">Revenue clearing accounts (FR-1.3)</div>
+        <div class="slx-grid c2">
+          <div class="form-group"><label class="form-label">Accrued Revenue Account <span style="color:var(--red)">*</span></label><select class="form-control" onchange="SLX.revAcc('accrued',this.value)"><option value="">— Select —</option>${S.accts.filter(a => a.type === 'Asset' && a.code !== '1310').map(a => `<option value="${a.code}"${a.code === S.accrued ? ' selected' : ''}>${esc(a.code + ' · ' + a.name)}</option>`).join('')}</select><div class="slx-hint">Current assets · units shipped but not yet invoiced</div></div>
+          <div class="form-group"><label class="form-label">Unearned Revenue Account <span style="color:var(--red)">*</span></label><select class="form-control" onchange="SLX.revAcc('unearned',this.value)"><option value="">— Select —</option>${S.accts.filter(a => a.type === 'Liability' && !/^2(1|3|15)/.test(a.code)).map(a => `<option value="${a.code}"${a.code === S.unearned ? ' selected' : ''}>${esc(a.code + ' · ' + a.name)}</option>`).join('')}</select><div class="slx-hint">Current liabilities · units invoiced but not yet shipped (or returned)</div></div>
+        </div>
       </div></div>
       <div class="card"><div class="card-header"><h3>Prototype controls</h3><span class="slx-hint">Not part of the product — lets the demo play each persona</span></div><div class="card-body">
         <label style="display:flex;gap:8px;align-items:center;margin-bottom:8px"><input type="checkbox" ${S.perm.override ? 'checked' : ''} onchange="SLX.perm('override',this.checked)"> Current user has <b>Override reserved stock</b></label>
@@ -8275,7 +8340,7 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
       </div></div>`;
     } else {
       const k = t, N = S.num[k];
-      const title = {so:'Sales Order Settings', cis:'Customer Items Shipment Settings', vir:'Vendor Items Receipt Settings'}[k];
+      const title = {so:'Sales Order Settings', cis:'Customer Items Shipment Settings', vir:'Vendor Items Receipt Settings', ro:'Return Order Settings'}[k];
       const tpls = (typeof wfTemplates !== 'undefined' ? wfTemplates : []).map(x => x.name);
       body = `<div class="card"><div class="card-header"><h3>${title}</h3></div><div class="card-body">
         <div class="slx-grid">
@@ -8302,12 +8367,13 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
     p.innerHTML = `<div class="page-header"><div><div class="breadcrumb"><span onclick="navigate('dashboard')">Home</span> / Settings / <span>Inventory &amp; Lots</span></div>
       <div class="page-title">Inventory &amp; Lot Settings</div><div class="page-subtitle">Shipments, receipts, lot numbering and expiry tracking</div></div>
       <div class="page-actions"><button class="btn btn-success" onclick="SLX.saveSettings()">💾 Save Changes</button></div></div>
-      <div class="slx-tabs">${tab('inv', 'Inventory Settings')}${tab('lot', 'Lot Number Settings')}${S.enabled ? tab('so', 'Sales Order Settings') + tab('cis', 'Customer Items Shipment Settings') + tab('vir', 'Vendor Items Receipt Settings') : ''}</div>${body}`;
+      <div class="slx-tabs">${tab('inv', 'Inventory Settings')}${tab('lot', 'Lot Number Settings')}${S.enabled ? tab('so', 'Sales Order Settings') + tab('cis', 'Customer Items Shipment Settings') + tab('vir', 'Vendor Items Receipt Settings') + tab('ro', 'Return Order Settings') : ''}</div>${body}`;
   }
   function toggleFeature(on) {
     if (!on) { if (S.locked) { toast('This setting cannot be turned off after shipments or receipts have been approved.', 'error'); } else { S.enabled = false; toast('Shipments, Receipts & Lot tracking turned off', 'warn'); } return refresh(); }
     const miss = missingGRNI();
     if (miss.length) { toast('Location ' + miss.map(l => l.name).join(', ') + ' has no GRNI account.', 'error'); return refresh(); }
+    if (!ACC(S.accrued) || !ACC(S.unearned)) { toast('Set the Accrued Revenue and Unearned Revenue accounts before enabling this feature.', 'error'); return refresh(); }
     S.enabled = true; toast('Shipments, Receipts & Lot/Expiry tracking enabled', 'success'); refresh();
   }
   function saveSettings() {
@@ -8434,7 +8500,7 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
   }
   function autoClose(s) {
     if (s.status !== 'Approved') return;
-    if (s.lines.every(l => l.del + l.rev >= l.qty && l.inv >= l.qty - l.rev)) { s.status = 'Closed'; toast(s.no + ' closed — fully delivered and invoiced', 'success'); }
+    if (s.lines.every(l => l.del - (l.repl || 0) + l.rev >= l.qty && l.inv >= l.qty - l.rev)) { s.status = 'Closed'; toast(s.no + ' closed — fully delivered and invoiced', 'success'); }
   }
   const stBadge = st => badge(st, {Draft:'badge-draft', 'Awaiting approval':'badge-waiting', Approved:'badge-approved', Closed:'badge-paid', Cancelled:'badge-cancelled'}[st] || 'badge-draft');
   const progBadge = t => badge(t, /^Not/.test(t) ? 'badge-draft' : /^Partially/.test(t) ? 'badge-partial' : 'badge-delivered');
@@ -8445,9 +8511,9 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
     if (!S.enabled) { p.innerHTML = head + offState('Sales Orders'); return; }
     const sf = shortfallSOs();
     p.innerHTML = head + `<div class="card"><div class="card-body no-pad"><table class="slx-t"><thead><tr><th>Order No.</th><th>Customer</th><th>Issue Date</th><th>Location</th><th class="n">Amount</th><th>Delivery</th><th>Invoicing</th><th>Status</th><th></th></tr></thead><tbody>
-      ${S.sos.slice().reverse().map(s => { const st = soState(s), live = s.status === 'Approved';
+      ${S.sos.slice().reverse().map(s => { const st = soState(s), live = s.status === 'Approved', vd = s.lines.some((l, x) => { const r = S.rev[revKey('SO', s.no, x)]; return r && r.acc.q > 0 && vatDue(r.accDate); });
         return `<tr><td><span class="slx-link" onclick="SLX.soView('${s.no}')">${esc(s.no)}</span></td><td>${esc(s.customer)}</td><td>${dd(s.date)}</td><td>${esc(LOC(s.loc).name)}</td><td class="n">SAR ${n2(sumCalc(s.lines).amt)}</td>
-        <td>${progBadge(st.del)}</td><td>${progBadge(st.inv)}</td><td>${stBadge(s.status)}${sf.has(s.no) ? ' <span class="slx-chip exp">Reservation shortfall</span>' : ''}</td>
+        <td>${progBadge(st.del)}</td><td>${progBadge(st.inv)}</td><td>${stBadge(s.status)}${sf.has(s.no) ? ' <span class="slx-chip exp">Reservation shortfall</span>' : ''}${vd ? ' ' + vatChip : ''}</td>
         <td style="white-space:nowrap"><button class="btn btn-outline btn-xs" onclick="SLX.soView('${s.no}')">👁</button>
           ${live && s.lines.some(l => soRemaining(l) > 0) ? `<button class="btn btn-outline btn-xs" title="Create Shipment" onclick="SLX.cisNew('SO','${s.no}')">🚚</button>` : ''}
           ${live && s.lines.some(l => l.qty - l.rev - l.inv > 0) ? `<button class="btn btn-outline btn-xs" title="Create Invoice" onclick="SLX.invFromSO('${s.no}')">🧾</button>` : ''}</td></tr>`; }).join('')}
@@ -8518,12 +8584,13 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
       <div class="slx-grid"><div><div class="form-label">Customer</div><b>${esc(s.customer)}</b><div class="slx-hint">${esc(s.addr)}</div></div><div><div class="form-label">Issue date · Terms</div>${dd(s.date)} · ${esc(s.terms)}</div>
       <div><div class="form-label">Location</div>${esc(LOC(s.loc).name)}</div><div><div class="form-label">Status</div>${stBadge(s.status)} ${progBadge(st.del)} ${progBadge(st.inv)}</div></div>
       ${s.desc ? `<div class="slx-hint" style="margin-bottom:10px">${esc(s.desc)}</div>` : ''}
-      <table class="slx-t"><thead><tr><th>#</th><th>Item</th><th class="n">Qty</th><th class="n">Delivered</th><th class="n">Invoiced</th><th class="n">Reversed</th><th class="n">Reserved now</th><th>UOM</th><th class="n">Unit price</th><th class="n">Amount</th><th></th></tr></thead><tbody>
-      ${s.lines.map((l, x) => `<tr><td>${x + 1}</td><td>${esc(IT(l.item).name)}<div class="slx-hint">${qtyTip(l.item, s.loc)}</div></td><td class="n">${qf(l.qty)}</td><td class="n">${qf(l.del)}</td><td class="n">${qf(l.inv)}</td><td class="n">${qf(l.rev)}</td>
+      <table class="slx-t"><thead><tr><th>#</th><th>Item</th><th class="n">Qty</th><th class="n">Delivered</th><th class="n">Invoiced</th><th class="n">Returned</th><th class="n">Reversed</th><th class="n">Reserved now</th><th>UOM</th><th class="n">Unit price</th><th class="n">Amount</th><th></th></tr></thead><tbody>
+      ${s.lines.map((l, x) => `<tr><td>${x + 1}</td><td>${esc(IT(l.item).name)}<div class="slx-hint">${qtyTip(l.item, s.loc)}</div></td><td class="n">${qf(l.qty)}</td><td class="n">${qf(l.del)}</td><td class="n">${qf(l.inv)}</td><td class="n">${qf(l.ret || 0)}${l.repl ? `<div class="slx-hint">${qf(l.repl)} to replace</div>` : ''}</td><td class="n">${qf(l.rev)}</td>
         <td class="n" style="font-weight:700">${live ? qf(soRemaining(l)) : '—'}</td><td>${esc(IT(l.item).uom)}</td><td class="n">${n2(l.price)}</td><td class="n">${n2(calc(l).amt)}</td>
         <td>${live && soRemaining(l) > 0 ? `<button class="btn btn-outline btn-xs" onclick="SLX.soReverse(${x})">Reverse remaining qty</button>` : ''}</td></tr>`).join('')}
       </tbody></table>${totals(sumCalc(s.lines))}
-      <div class="slx-sec">Linked documents</div><div class="slx-hint">${[...S.cis.filter(c => c.srcNo === no).map(c => `<span class="slx-link" onclick="SLX.cisView('${c.no}')">${c.no}</span>`), ...S.invs.filter(i => i.so === no).map(i => `<span class="slx-link" onclick="SLX.invView('${i.no}')">${i.no}</span>`)].join(' · ') || 'None yet'}</div>`,
+      <div class="slx-sec">Linked documents</div><div class="slx-hint">${[...S.cis.filter(c => c.srcNo === no).map(c => `<span class="slx-link" onclick="SLX.cisView('${c.no}')">${c.no}</span>`), ...S.invs.filter(i => i.so === no).map(i => `<span class="slx-link" onclick="SLX.invView('${i.no}')">${i.no}</span>`), ...S.ros.filter(r => r.so === no).map(r => `<span class="slx-link" onclick="SLX.roView('${r.no}')">${r.no}</span>`), ...S.cns.filter(c => c.so === no).map(c => esc(c.no))].join(' · ') || 'None yet'}</div>
+      ${soRevBlock(s)}`,
       `${s.status === 'Draft' ? `<button class="btn btn-outline" onclick="SLX.soEdit('${no}')">Edit</button>` : ''}
        ${['Draft', 'Approved', 'Awaiting approval'].includes(s.status) ? `<button class="btn btn-ghost" onclick="SLX.soCancel('${no}')">Cancel order</button>` : ''}
        <button class="btn btn-outline" onclick="showToast('Sales order PDF generated','info')">🖨 Print</button>
@@ -8531,6 +8598,13 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
        ${s.status === 'Awaiting approval' ? `<button class="btn btn-primary" onclick="SLX.soFinal('${no}')">Final approval</button>` : ''}
        ${live && s.lines.some(l => soRemaining(l) > 0) ? `<button class="btn btn-teal" onclick="SLX.cisNew('SO','${no}')">🚚 Create Shipment</button>` : ''}
        ${live && s.lines.some(l => l.qty - l.rev - l.inv > 0) ? `<button class="btn btn-primary" onclick="SLX.invFromSO('${no}')">🧾 Create Invoice</button>` : ''}`);
+  }
+  // revenue position of each SO line (shown on the SO view)
+  function soRevBlock(s) {
+    const rows = s.lines.map((l, x) => ({l, r:S.rev[revKey('SO', s.no, x)]})).filter(o => o.r);
+    if (!rows.length) return '';
+    return `<div class="slx-sec">Revenue position (§7.12)</div><table class="slx-t"><thead><tr><th>Item</th><th class="n">Shipped, not invoiced</th><th class="n">Accrued Revenue</th><th class="n">Invoiced, not shipped</th><th class="n">Unearned Revenue</th><th class="n">Recognized (shipped &amp; invoiced)</th></tr></thead><tbody>
+      ${rows.map(o => `<tr><td>${esc(IT(o.l.item).name)}</td><td class="n">${qf(o.r.acc.q)}${o.r.acc.q > 0 && vatDue(o.r.accDate) ? ' ' + vatChip : ''}</td><td class="n">${n2(o.r.acc.v)}</td><td class="n">${qf(o.r.une.q)}</td><td class="n">${n2(o.r.une.v)}</td><td class="n">${qf(o.r.mat.q)} · ${n2(o.r.mat.v)}</td></tr>`).join('')}</tbody></table>`;
   }
   function soReverse(x) {
     const s = SO(V.no), l = s.lines[x], max = soRemaining(l);
@@ -8544,7 +8618,7 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
   /* ══════════ CUSTOMER ITEMS SHIPMENT (§7.6) ══════════ */
   function shipSources() {
     const so = S.sos.filter(s => s.status === 'Approved' && s.lines.some(l => soRemaining(l) > 0)).map(s => ({type:'SO', no:s.no, label:s.no + ' — ' + s.customer}));
-    const inv = S.invs.filter(i => i.status === 'Approved' && i.noStock && !i.so && i.lines.some(l => l.qty - l.shipped > 0)).map(i => ({type:'INV', no:i.no, label:i.no + ' — ' + i.customer + ' (deliver later)'}));
+    const inv = S.invs.filter(i => i.status === 'Approved' && i.noStock && !i.so && i.lines.some(l => l.qty - l.shipped + (l.repl || 0) > 0)).map(i => ({type:'INV', no:i.no, label:i.no + ' — ' + i.customer + ' (deliver later)'}));
     return {so, inv};
   }
   function renderCIS() {
@@ -8567,7 +8641,7 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
     const src = F.srcType === 'SO' ? SO(no) : INV(no);
     Object.assign(F, {customer:src.customer, addr:(S.customers.find(c => c.name === src.customer) || {}).addr || src.addr || '', loc:src.loc, mdate:src.date});
     src.lines.forEach((l, x) => {
-      const rem = F.srcType === 'SO' ? soRemaining(l) : l.qty - l.shipped;
+      const rem = F.srcType === 'SO' ? soRemaining(l) : l.qty - l.shipped + (l.repl || 0);
       if (rem <= 0) return;
       if (tracked(l.item)) {
         const r = fefo(l.item, src.loc, rem, false);
@@ -8579,7 +8653,7 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
   }
   function cisRemaining(src) {
     const d = F.srcType === 'SO' ? SO(F.srcNo) : INV(F.srcNo);
-    const l = d.lines[src]; return F.srcType === 'SO' ? soRemaining(l) : l.qty - l.shipped;
+    const l = d.lines[src]; return F.srcType === 'SO' ? soRemaining(l) : l.qty - l.shipped + (l.repl || 0);
   }
   function drawCIS() {
     const srcs = shipSources(), ed = S.num.cis.mode === 'editable';
@@ -8685,16 +8759,24 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
     if (errs.length) { toast(errs[0], 'error'); return; }
     c.lines = expandLots(c.lines);
     const src = c.srcType === 'SO' ? SO(c.srcNo) : INV(c.srcNo);
-    let cost = 0;
+    let cost = 0, une = 0, acc = 0;
     c.lines.forEach(l => {
       move(l.item, c.loc, tracked(l.item) ? l.lot : null, -l.qty, {date:c.mdate, type:'CIS', doc:c.no, party:c.customer});
-      cost += l.qty * IT(l.item).cost;
-      if (c.srcType === 'SO') src.lines[l.src].del += l.qty; else src.lines[l.src].shipped += l.qty;
+      l.cost = IT(l.item).cost; cost += l.qty * l.cost;
+      const sl = src.lines[l.src];
+      if (c.srcType === 'SO') { sl.del += l.qty; if (sl.repl) sl.repl = Math.max(0, sl.repl - l.qty); }
+      else { sl.shipped += l.qty; if (sl.repl) sl.repl = Math.max(0, sl.repl - l.qty); }
+      // FR-6.6: match against units already invoiced
+      const r = rv(revKey(c.srcType, c.srcNo, l.src), {item:l.item, customer:c.customer, so:c.srcType === 'SO' ? c.srcNo : ''});
+      const m = revShip(r, l.qty, unitNet(sl), c.mdate);
+      l.une = m.une; l.acc = m.acc; une += m.une; acc += m.acc;
     });
     c.status = 'Approved'; lockFeature();
-    postJE(c.no, 'Customer items shipment — ' + c.customer, [{acc:'5000 · Cost of Goods Sold', dr:cost}, {acc:invAcc(c.loc), cr:cost}], c.mdate);
+    postJE(c.no, 'Customer items shipment — ' + c.customer, [
+      {acc:UNEARNED() + ' (invoiced first)', dr:une}, {acc:ACCRUED() + ' (shipped first)', dr:acc}, {acc:'5000 · Cost of Goods Sold', dr:cost},
+      {acc:SALES, cr:une + acc}, {acc:invAcc(c.loc), cr:cost}], c.mdate);
     if (c.srcType === 'SO') autoClose(src);
-    toast(no + ' approved — stock deducted per lot, COGS posted', 'success'); refresh(); showJE(no);
+    toast(no + ' approved — stock deducted per lot, revenue and COGS recognized', 'success'); refresh(); showJE(no);
   }
   function cisView(no) {
     const c = CIS(no); V = {kind:'cis', no};
@@ -8709,7 +8791,8 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
       `<button class="btn btn-outline" onclick="showToast('Delivery note with lots and expiry dates printed','info')">🖨 Print</button>
        ${c.status === 'Draft' ? `<button class="btn btn-primary" onclick="SLX.close();SLX.cisApprove('${no}')">${wfFor('cis') ? 'Submit for approval' : 'Approve'}</button>` : ''}
        ${c.status === 'Awaiting approval' ? `<button class="btn btn-primary" onclick="SLX.close();SLX.cisApprove('${no}')">Final approval</button>` : ''}
-       ${c.status === 'Approved' ? `<button class="btn btn-teal" onclick="SLX.doFromCIS('${no}')">🚚 Create Delivery Order</button>` : ''}`);
+       ${c.status === 'Approved' ? `<button class="btn btn-teal" onclick="SLX.doFromCIS('${no}')">🚚 Create Delivery Order</button>` : ''}
+       ${c.status === 'Approved' && roReturnable('CIS', no).some(x => x.max > 0) ? `<button class="btn btn-outline" onclick="SLX.roNew('CIS','${no}')">↩ Create Return Order</button>` : ''}`);
   }
   function doFromCIS(no) {
     const c = CIS(no);
@@ -9096,7 +9179,7 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
           <td style="min-width:280px">${tracked(l.item) ? `<select class="form-control" onchange="SLX.fv('lines.${x}.lot',this.value)">${lotOptions(l.item, F.loc, l.lot)}</select>${l.lot && l.sug && l.lot !== l.sug ? '<span class="slx-chip vio">FEFO overridden</span>' : ''}` : '<span class="slx-hint">Not lot-tracked</span>'}</td>
           <td>${lot ? dd(lot.exp) + ' ' + expChip(lot) : '—'}</td></tr>`; }).join('')}</tbody></table>` : ''}
       ${totals(sumCalc(F.lines))}
-      ${S.enabled ? `<div class="slx-hint" style="margin-top:8px">${F.so ? 'From a Sales Order: posts AR / Revenue / VAT only. Stock and COGS move on the shipment.' : F.deliverLater ? 'Deliver later: posts AR / Revenue / VAT only.' : 'Unlinked: checked against Available, moves stock per lot and posts COGS (as today).'}</div>` : ''}`,
+      ${S.enabled ? `<div class="slx-hint" style="margin-top:8px">${F.so ? 'From a Sales Order: posts AR / VAT. Units already shipped clear Accrued Revenue (price difference to Sales Revenue); units not yet shipped go to Unearned Revenue. Stock and COGS move on the shipment.' : F.deliverLater ? 'Deliver later: posts Dr AR / Cr Unearned Revenue · Cr VAT. The shipment recognizes the revenue.' : 'Unlinked: checked against Available, moves stock per lot, posts revenue and COGS in one entry (as today).'}</div>` : ''}`,
       `<button class="btn btn-ghost" onclick="SLX.close()">Cancel</button><button class="btn btn-primary" onclick="SLX.invSave()">Save &amp; Approve</button>`);
   }
   function invSave() {
@@ -9113,12 +9196,22 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
       lines:lines.map(l => Object.assign({}, l, {qty:+l.qty, shipped:0}))};
     S.invs.push(inv);
     const t = sumCalc(inv.lines);
-    const je = [{acc:'1200 · Accounts Receivable — ' + inv.customer, dr:t.amt}, {acc:'4000 · Revenue - Sales', cr:t.tbv}, {acc:'2300 · VAT Payable (Output)', cr:t.vat}];
-    if (moves) {
+    const je = [{acc:'1200 · Accounts Receivable — ' + inv.customer, dr:t.amt}];
+    if (moves) {   // unlinked invoice that moves stock itself: today's single entry (D20)
       let cost = 0;
-      inv.lines.forEach(l => { move(l.item, inv.loc, tracked(l.item) ? l.lot : null, -l.qty, {date:inv.date, type:'INV', doc:inv.no, party:inv.customer}); cost += l.qty * IT(l.item).cost; });
-      je.push({acc:'5000 · Cost of Goods Sold', dr:cost}, {acc:invAcc(inv.loc), cr:cost});
-    }
+      inv.lines.forEach(l => { move(l.item, inv.loc, tracked(l.item) ? l.lot : null, -l.qty, {date:inv.date, type:'INV', doc:inv.no, party:inv.customer}); l.cost = IT(l.item).cost; cost += l.qty * l.cost;
+        if (S.enabled) { const r = rv(revKey('INV', inv.no, l.item), {item:l.item, customer:inv.customer, so:''}), v = calc(l).tbv; r.mat.q += l.qty; r.mat.v += v; } });
+      je.push({acc:SALES, cr:t.tbv}, {acc:'2300 · VAT Payable (Output)', cr:t.vat}, {acc:'5000 · Cost of Goods Sold', dr:cost}, {acc:invAcc(inv.loc), cr:cost});
+    } else if (S.enabled) {   // §7.12: ship-first units clear Accrued, invoice-first units go to Unearned
+      let acc = 0, diff = 0, une = 0;
+      inv.lines.forEach((l, x) => {
+        const key = F.so ? revKey('SO', F.so, l.soLine) : revKey('INV', inv.no, x);
+        const m = revInvoice(rv(key, {item:l.item, customer:inv.customer, so:F.so || ''}), l.qty, calc(l).tbv / l.qty);
+        l.key = key; acc += m.acc; diff += m.diff; une += m.une;
+      });
+      je.push({acc:ACCRUED() + ' (shipped first)', cr:acc}, {acc:SALES + ' (price difference vs SO)', cr:diff}, {acc:UNEARNED() + ' (not yet shipped)', cr:une}, {acc:'2300 · VAT Payable (Output)', cr:t.vat});
+    } else je.push({acc:SALES, cr:t.tbv}, {acc:'2300 · VAT Payable (Output)', cr:t.vat});
+    if (moves && S.enabled) inv.lines.forEach(l => l.key = revKey('INV', inv.no, l.item));
     if (F.so) { const s = SO(F.so); inv.lines.forEach(l => s.lines[l.soLine].inv += l.qty); autoClose(s); }
     postJE(inv.no, 'Sales invoice — ' + inv.customer, je, inv.date);
     close(); toast(inv.no + ' approved' + (moves ? ' — stock deducted, COGS posted' : ' — no stock movement'), 'success'); refresh(); showJE(inv.no);
@@ -9129,7 +9222,9 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
       <table class="slx-t"><thead><tr><th>Item</th><th class="n">Qty</th><th class="n">Shipped</th><th>Lot</th><th class="n">Amount</th></tr></thead><tbody>
       ${i.lines.map(l => `<tr><td>${esc(IT(l.item).name)}</td><td class="n">${qf(l.qty)}</td><td class="n">${i.noStock ? qf(l.shipped) : '—'}</td><td>${l.lot ? esc(LOT(l.lot).no) : '—'}</td><td class="n">${n2(calc(l).amt)}</td></tr>`).join('')}</tbody></table>
       <div class="slx-sec">Journal</div>${jeTable(jeOf(no))}`,
-      `${i.noStock && !i.so && i.lines.some(l => l.qty - l.shipped > 0) ? `<button class="btn btn-teal" onclick="SLX.cisNew('INV','${no}')">🚚 Create Shipment</button>` : ''}`, 'modal-lg');
+      `${i.noStock && !i.so && i.lines.some(l => l.qty - l.shipped + (l.repl || 0) > 0) ? `<button class="btn btn-teal" onclick="SLX.cisNew('INV','${no}')">🚚 Create Shipment</button>` : ''}
+       ${S.enabled && !i.noStock && roReturnable('INV', no).some(x => x.max > 0) ? `<button class="btn btn-outline" onclick="SLX.roNew('INV','${no}')">↩ Create Return Order</button>` : ''}
+       ${S.enabled ? `<button class="btn btn-outline" onclick="SLX.cnNew('${no}')">Credit Note</button>` : ''}`, 'modal-lg');
   }
   function renderInvCard() {
     const p = document.getElementById('panel-invoices'); if (!p) return;
@@ -9143,63 +9238,213 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
   }
 
   /* ══════════ CREDIT NOTE, DEBIT NOTE, TRANSFER, ADJUSTMENT (§7.10) ══════════ */
-  function shippedTo(doc) {   // lots shipped on a CIS or a stock-moving invoice, less what was already returned
-    const out = {};
-    S.ledger.filter(m => m.doc === doc && m.qty < 0).forEach(m => { const k = m.item + '|' + (m.lot || ''); out[k] = (out[k] || 0) - m.qty; });
-    S.cns.filter(c => c.src === doc).forEach(c => c.lines.forEach(l => { const k = l.item + '|' + (l.lot || ''); out[k] = (out[k] || 0) - l.qty; }));
-    return out;
-  }
   function renderCN() {
     const p = document.getElementById('panel-credit-notes'); if (!p) return;
-    p.innerHTML = `<div class="page-header"><div><div class="breadcrumb"><span onclick="navigate('dashboard')">Home</span> / Sales / <span>Credit Notes</span></div><div class="page-title">Credit Notes</div></div>
+    p.innerHTML = `<div class="page-header"><div><div class="breadcrumb"><span onclick="navigate('dashboard')">Home</span> / Sales / <span>Credit Notes</span></div><div class="page-title">Credit Notes</div>${S.enabled ? '<div class="page-subtitle">Money only — returned goods come back through a Return Order</div>' : ''}</div>
       <div class="page-actions"><button class="btn btn-primary" onclick="${S.enabled ? 'SLX.cnNew()' : `showToast('New credit note opened','')`}">+ New Credit Note</button></div></div>
-      <div class="card"><div class="card-body no-pad"><table class="slx-t"><thead><tr><th>Credit #</th><th>Customer</th><th>Original document</th><th>Date</th>${S.enabled ? '<th>Lots</th>' : ''}<th class="n">Amount</th><th>Status</th></tr></thead><tbody>
-      ${S.cns.slice().reverse().map(c => `<tr><td style="font-weight:700;color:var(--accent)">${esc(c.no)}</td><td>${esc(c.customer)}</td><td>${esc(c.src || 'Unlinked')}</td><td>${dd(c.date)}</td>${S.enabled ? `<td>${c.lines.map(l => l.lot ? esc(LOT(l.lot).no) : '—').join(', ')}</td>` : ''}<td class="n">SAR ${n2(c.amt)}</td><td>${badge('Applied', 'badge-approved')}</td></tr>`).join('')}
-      <tr><td style="font-weight:700;color:var(--accent)">CN2026-004</td><td>Hassan Brothers</td><td>INV2026-012</td><td>${dd('2026-06-08')}</td>${S.enabled ? '<td>—</td>' : ''}<td class="n">SAR 2,400.00</td><td>${badge('Applied', 'badge-approved')}</td></tr>
-      <tr><td style="font-weight:700;color:var(--accent)">CN2026-003</td><td>Riyadh Supplies LLC</td><td>INV2026-009</td><td>${dd('2026-05-14')}</td>${S.enabled ? '<td>—</td>' : ''}<td class="n">SAR 850.00</td><td>${badge('Draft', 'badge-draft')}</td></tr>
+      ${S.enabled ? '<div class="slx-warn">Credit Notes no longer return stock while Shipments are enabled. To take goods back, create a <span class="slx-link" onclick="navigate(\'return-orders\')">Return Order</span> from the Shipment.</div>' : ''}
+      <div class="card"><div class="card-body no-pad"><table class="slx-t"><thead><tr><th>Credit #</th><th>Customer</th><th>Original invoice</th><th>Date</th>${S.enabled ? '<th class="n">Unearned cleared</th><th class="n">Sales Revenue</th>' : ''}<th class="n">Amount</th><th>Status</th></tr></thead><tbody>
+      ${S.cns.slice().reverse().map(c => `<tr><td style="font-weight:700;color:var(--accent)">${esc(c.no)}</td><td>${esc(c.customer)}</td><td>${esc(c.src || 'Unlinked')}</td><td>${dd(c.date)}</td>${S.enabled ? `<td class="n">${n2(c.une)}</td><td class="n">${n2(c.sales)}</td>` : ''}<td class="n">SAR ${n2(c.amt)}</td><td>${badge('Applied', 'badge-approved')}</td></tr>`).join('')}
+      <tr><td style="font-weight:700;color:var(--accent)">CN2026-004</td><td>Hassan Brothers</td><td>INV2026-012</td><td>${dd('2026-06-08')}</td>${S.enabled ? '<td class="n">—</td><td class="n">—</td>' : ''}<td class="n">SAR 2,400.00</td><td>${badge('Applied', 'badge-approved')}</td></tr>
+      <tr><td style="font-weight:700;color:var(--accent)">CN2026-003</td><td>Riyadh Supplies LLC</td><td>INV2026-009</td><td>${dd('2026-05-14')}</td>${S.enabled ? '<td class="n">—</td><td class="n">—</td>' : ''}<td class="n">SAR 850.00</td><td>${badge('Draft', 'badge-draft')}</td></tr>
       </tbody></table></div></div>`;
   }
-  function cnSources(cust) {
-    return [...S.cis.filter(c => c.customer === cust && c.status === 'Approved').map(c => c.no), ...S.invs.filter(i => i.customer === cust && !i.noStock).map(i => i.no)];
+  // invoice lines grouped by revenue key, with what is still creditable
+  function cnGroups(no) {
+    const i = INV(no), g = {};
+    i.lines.forEach((l, x) => {
+      const key = l.key || (i.so ? revKey('SO', i.so, l.soLine) : i.noStock ? revKey('INV', no, x) : revKey('INV', no, l.item));
+      if (!g[key]) g[key] = {key, item:l.item, qty:0, net:0};
+      g[key].qty += l.qty; g[key].net += calc(l).tbv;
+    });
+    return Object.values(g).map(o => {
+      const done = S.cns.filter(c => c.src === no).reduce((a, c) => a + c.lines.filter(z => z.key === o.key).reduce((b, z) => b + z.amt, 0), 0);
+      return Object.assign(o, {left:Math.max(0, o.net - done), amt:0});
+    });
   }
-  function cnNew() { F = {kind:'cn', customer:S.customers[0].name, src:'', loc:'MAIN', date:TODAY, errs:[], lines:[]}; cnLoad(''); }
-  function cnLoad(src) {
-    F.src = src; F.lines = [];
-    if (src) {
-      const d = CIS(src) || INV(src); F.loc = d.loc;
-      const sh = shippedTo(src);
-      Object.keys(sh).filter(k => sh[k] > 0).forEach(k => { const [item, lot] = k.split('|'); F.lines.push({item, lot, max:sh[k], qty:0, price:(SO(d.srcNo || d.so || '') ? SO(d.srcNo || d.so).lines.find(l => l.item === item).price : IT(item).price)}); });
-    } else F.lines.push({item:'PAR', lot:'', max:null, qty:1, price:IT('PAR').price});
+  function cnNew(no) { close(); F = {kind:'cn', customer:no ? INV(no).customer : S.customers[0].name, src:'', date:TODAY, errs:[], lines:[]}; cnLoad(no || ''); }
+  function cnLoad(no) {
+    F.src = no; F.errs = [];
+    F.lines = no ? cnGroups(no) : [{key:'', item:'PAR', qty:0, net:0, left:null, amt:0}];
     drawCN();
   }
+  function cnSplit(l) {   // preview of FR-11.7 without changing the state
+    if (!l.key || !S.rev[l.key]) return {une:0, sales:+l.amt || 0};
+    const u = Math.min(+l.amt || 0, S.rev[l.key].une.v);
+    return {une:u, sales:(+l.amt || 0) - u};
+  }
   function drawCN() {
-    const linked = !!F.src;
+    const linked = !!F.src, srcs = S.invs.filter(i => i.customer === F.customer && i.status === 'Approved');
+    const tot = F.lines.reduce((t, l) => { const sp = cnSplit(l); t.une += sp.une; t.sales += sp.sales; return t; }, {une:0, sales:0});
+    const net = tot.une + tot.sales;
     modal('New Credit Note', err(F.errs) + `
       <div class="slx-grid">
-        <div class="form-group"><label class="form-label">Customer</label><select class="form-control" onchange="SLX.fv('customer',this.value);SLX.cnLoad('')">${custOpts(F.customer)}</select></div>
-        <div class="form-group" style="grid-column:span 2"><label class="form-label">Original Invoice / Shipment</label><select class="form-control" onchange="SLX.cnLoad(this.value)"><option value="">Unlinked — any lot of the item</option>${cnSources(F.customer).map(s => `<option${s === F.src ? ' selected' : ''}>${esc(s)}</option>`).join('')}</select>
-          <div class="slx-hint">${linked ? 'Only the lots shipped to this customer on that document are offered, with the quantity still returnable.' : 'Linked returns are limited to the original lots.'}</div></div>
-        <div class="form-group"><label class="form-label">Location</label><select class="form-control" ${linked ? 'disabled' : ''} onchange="SLX.fv('loc',this.value)">${locOpts(F.loc)}</select></div>
+        <div class="form-group"><label class="form-label">Customer</label><select class="form-control" onchange="SLX.fv('customer',this.value,1);SLX.cnLoad('')">${custOpts(F.customer)}</select></div>
+        <div class="form-group" style="grid-column:span 2"><label class="form-label">Original Sales Invoice</label><select class="form-control" onchange="SLX.cnLoad(this.value)"><option value="">Unlinked — posts to Sales Revenue</option>${srcs.map(i => `<option value="${i.no}"${i.no === F.src ? ' selected' : ''}>${esc(i.no)} · ${dd(i.date)}${i.so ? ' · ' + esc(i.so) : ''}</option>`).join('')}</select>
+          <div class="slx-hint">Money only: AR, VAT and revenue. No stock moves — use a Return Order for goods.</div></div>
+        <div class="form-group"><label class="form-label">Issue Date</label><input class="form-control" type="date" value="${F.date}" onchange="SLX.fv('date',this.value)"></div>
       </div>
-      <table class="slx-t"><thead><tr><th>Item</th><th>Lot</th>${linked ? '<th class="n">Returnable</th>' : ''}<th class="n">Return qty</th><th class="n">Unit price</th><th class="n">Amount</th></tr></thead><tbody>
-      ${F.lines.map((l, x) => { const lot = l.lot && LOT(l.lot);
-        return `<tr><td>${linked ? esc(IT(l.item).name) : `<select class="form-control" onchange="SLX.fv('lines.${x}.item',this.value);SLX.fv('lines.${x}.lot','')">${itemOpts(l.item)}</select>`}</td>
-        <td>${linked ? (lot ? esc(lot.no) + ' ' + expChip(lot) : '—') : tracked(l.item) ? `<select class="form-control" onchange="SLX.fv('lines.${x}.lot',this.value)">${lotOptions(l.item, F.loc, l.lot, {list:S.lots.filter(z => z.item === l.item).sort(fefoSort), allowExpired:true})}</select>` : '—'}</td>
-        ${linked ? `<td class="n">${qf(l.max)}</td>` : ''}<td><input class="form-control" type="number" min="0" style="width:75px" value="${l.qty}" onchange="SLX.fv('lines.${x}.qty',this.value)"></td><td class="n">${n2(l.price)}</td><td class="n">${n2(l.qty * l.price * (1 + VAT))}</td></tr>`; }).join('')}
-      </tbody></table>`,
-      `<button class="btn btn-ghost" onclick="SLX.close()">Cancel</button><button class="btn btn-primary" onclick="SLX.cnSave()">Save &amp; Approve</button>`, 'modal-lg');
+      <table class="slx-t"><thead><tr><th>Item</th>${linked ? '<th class="n">Invoiced (net)</th><th class="n">Still creditable</th><th class="n">Open Unearned</th>' : ''}<th class="n">Credit amount (before VAT)</th><th class="n">→ Unearned Revenue</th><th class="n">→ Sales Revenue</th><th class="n">VAT</th></tr></thead><tbody>
+      ${F.lines.map((l, x) => { const sp = cnSplit(l), r = l.key && S.rev[l.key];
+        return `<tr><td>${linked ? esc(IT(l.item).name) : `<select class="form-control" onchange="SLX.fv('lines.${x}.item',this.value)">${itemOpts(l.item)}</select>`}</td>
+        ${linked ? `<td class="n">${n2(l.net)}</td><td class="n">${n2(l.left)}</td><td class="n">${n2(r ? r.une.v : 0)}</td>` : ''}
+        <td><input class="form-control" type="number" min="0" step="0.01" style="width:110px" value="${l.amt}" onchange="SLX.fv('lines.${x}.amt',this.value)"></td>
+        <td class="n">${n2(sp.une)}</td><td class="n">${n2(sp.sales)}</td><td class="n">${n2((+l.amt || 0) * VAT)}</td></tr>`; }).join('')}
+      </tbody></table>
+      <div class="slx-sec">Journal preview</div>
+      <table class="slx-t slx-je"><thead><tr><th>Account</th><th class="n">Debit</th><th class="n">Credit</th></tr></thead><tbody>
+        ${tot.une ? `<tr><td>${esc(UNEARNED())}</td><td class="n">${n2(tot.une)}</td><td></td></tr>` : ''}
+        ${tot.sales ? `<tr><td>${esc(SALES)}</td><td class="n">${n2(tot.sales)}</td><td></td></tr>` : ''}
+        <tr><td>2300 · VAT Payable (Output)</td><td class="n">${n2(net * VAT)}</td><td></td></tr>
+        <tr><td style="padding-left:28px">1200 · Accounts Receivable — ${esc(F.customer)}</td><td></td><td class="n">${n2(net * (1 + VAT))}</td></tr></tbody></table>
+      <div class="slx-hint" style="margin-top:6px">The amount first clears the invoice line's open Unearned balance (units invoiced but not shipped, or already returned); the rest reduces Sales Revenue.</div>`,
+      `<button class="btn btn-ghost" onclick="SLX.close()">Cancel</button><button class="btn btn-primary" onclick="SLX.cnSave()">Save &amp; Approve</button>`);
   }
   function cnSave() {
     F.errs = [];
-    const lines = F.lines.filter(l => +l.qty > 0);
-    if (!lines.length) F.errs.push('Enter a return quantity.');
-    lines.forEach(l => { if (l.max !== null && l.qty > l.max) F.errs.push(`${IT(l.item).name}: Quantity exceeds the remaining quantity (${qf(l.max)}).`); if (tracked(l.item) && IT(l.item).mand && !l.lot) F.errs.push(`${IT(l.item).name}: Lot number is required for this item.`); });
+    const lines = F.lines.filter(l => +l.amt > 0);
+    if (!lines.length) F.errs.push('Enter a credit amount.');
+    lines.forEach(l => { if (l.left !== null && +l.amt > l.left + 0.004) F.errs.push(`${IT(l.item).name}: amount exceeds the creditable value (${n2(l.left)}).`); });
     if (F.errs.length) return drawCN();
-    const no = 'CN2026-' + pad(S.cnNext++, 3); let cost = 0, net = 0;
-    lines.forEach(l => { move(l.item, F.loc, l.lot || null, +l.qty, {type:'CN', doc:no, party:F.customer}); cost += l.qty * IT(l.item).cost; net += l.qty * l.price; });
-    S.cns.push({no, customer:F.customer, src:F.src, loc:F.loc, date:TODAY, lines:lines.map(l => ({item:l.item, lot:l.lot, qty:+l.qty})), amt:net * (1 + VAT)});
-    postJE(no, 'Credit note — ' + F.customer, [{acc:invAcc(F.loc), dr:cost}, {acc:'4000 · Revenue - Sales', dr:net}, {acc:'2300 · VAT Payable (Output)', dr:net * VAT}, {acc:'5000 · Cost of Goods Sold', cr:cost}, {acc:'1200 · Accounts Receivable — ' + F.customer, cr:net * (1 + VAT)}]);
-    close(); toast(no + ' approved — stock returned to the original lot', 'success'); refresh(); showJE(no);
+    const no = 'CN2026-' + pad(S.cnNext++, 3); let une = 0, sales = 0;
+    const out = lines.map(l => { const sp = l.key ? revCredit(rv(l.key, {item:l.item, customer:F.customer}), +l.amt) : {une:0, sales:+l.amt}; une += sp.une; sales += sp.sales; return {key:l.key, item:l.item, amt:+l.amt, une:sp.une, sales:sp.sales}; });
+    const net = une + sales, i = F.src && INV(F.src);
+    S.cns.push({no, customer:F.customer, src:F.src, so:i ? i.so : '', date:F.date, lines:out, une, sales, amt:net * (1 + VAT)});
+    postJE(no, 'Credit note — ' + F.customer, [{acc:UNEARNED(), dr:une}, {acc:SALES, dr:sales}, {acc:'2300 · VAT Payable (Output)', dr:net * VAT}, {acc:'1200 · Accounts Receivable — ' + F.customer, cr:net * (1 + VAT)}], F.date);
+    close(); toast(no + ' approved — money only, no stock movement', 'success'); refresh(); showJE(no);
+  }
+
+  /* ══════════ RETURN ORDER (§7.11) ══════════ */
+  // returnable quantity per source line + lot: shipped on the document less earlier Return Orders
+  function roReturnable(type, no) {
+    const d = type === 'CIS' ? CIS(no) : INV(no); if (!d) return [];
+    const g = {};
+    d.lines.forEach((l, x) => {
+      const key = type === 'CIS' ? revKey(d.srcType, d.srcNo, l.src) : revKey('INV', no, l.item);
+      const k = key + '|' + (l.lot || '');
+      if (!g[k]) g[k] = {key, item:l.item, lot:l.lot || '', src:type === 'CIS' ? l.src : x, cost:l.cost || IT(l.item).cost, shipped:0};
+      g[k].shipped += l.qty;
+    });
+    return Object.values(g).map(o => {
+      const back = S.ros.filter(r => r.srcNo === no && r.status === 'Approved').reduce((a, r) => a + r.lines.filter(z => z.key === o.key && (z.lot || '') === o.lot).reduce((b, z) => b + z.qty, 0), 0);
+      return Object.assign(o, {max:o.shipped - back, qty:0});
+    });
+  }
+  function roSources(cust) {
+    return [...S.cis.filter(c => c.status === 'Approved' && (!cust || c.customer === cust) && roReturnable('CIS', c.no).some(x => x.max > 0)).map(c => ({type:'CIS', no:c.no, label:c.no + ' — ' + c.customer + ' · ' + c.srcNo})),
+      ...S.invs.filter(i => i.status === 'Approved' && !i.noStock && (!cust || i.customer === cust) && roReturnable('INV', i.no).some(x => x.max > 0)).map(i => ({type:'INV', no:i.no, label:i.no + ' — ' + i.customer + ' (unlinked invoice)'}))];
+  }
+  function renderRO() {
+    const p = document.getElementById('panel-return-orders'); if (!p) return;
+    const head = `<div class="page-header"><div><div class="breadcrumb"><span onclick="navigate('dashboard')">Home</span> / Sales / <span>Return Orders</span></div><div class="page-title">Return Orders</div><div class="page-subtitle">Takes shipped goods back into their original lots · reverses COGS and the shipment's revenue</div></div>
+      <div class="page-actions">${S.enabled ? '<button class="btn btn-primary" onclick="SLX.roNew()">+ New Return Order</button>' : ''}</div></div>`;
+    if (!S.enabled) { p.innerHTML = head + offState('Return Orders'); return; }
+    p.innerHTML = head + `<div class="card"><div class="card-body no-pad">${S.ros.length ? `<table class="slx-t"><thead><tr><th>Return No.</th><th>Customer</th><th>Source</th><th>Movement Date</th><th>Location</th><th class="n">Qty</th><th>Replacement</th><th>Status</th><th></th></tr></thead><tbody>
+      ${S.ros.slice().reverse().map(r => `<tr><td><span class="slx-link" onclick="SLX.roView('${r.no}')">${esc(r.no)}</span></td><td>${esc(r.customer)}</td><td>${esc(r.srcNo)}</td><td>${dd(r.mdate)}</td><td>${esc(LOC(r.loc).name)}</td><td class="n">${qf(r.lines.reduce((a, l) => a + l.qty, 0))}</td><td>${r.repl ? '<span class="slx-chip info">Expected</span>' : '—'}</td><td>${stBadge(r.status)}</td><td><button class="btn btn-outline btn-xs" onclick="SLX.roView('${r.no}')">👁</button></td></tr>`).join('')}</tbody></table>`
+      : '<div class="slx-off" style="border:none"><h3>No return orders yet</h3><p>Create one from an approved Customer Items Shipment (↩) or with + New Return Order.</p></div>'}</div></div>`;
+  }
+  function roNew(type, no) {
+    close();
+    F = {kind:'ro', no:numPreview('ro'), srcType:type || 'CIS', srcNo:'', customer:'', date:TODAY, mdate:TODAY, loc:'MAIN', repl:false, reason:'', so:'', lines:[], errs:[]};
+    if (no) roLoad(type + '|' + no); else drawRO();
+  }
+  function roLoad(v) {
+    F.errs = []; F.lines = [];
+    if (!v) { F.srcNo = ''; return drawRO(); }
+    const [type, no] = v.split('|'); F.srcType = type; F.srcNo = no;
+    const d = type === 'CIS' ? CIS(no) : INV(no);
+    Object.assign(F, {customer:d.customer, loc:d.loc, so:type === 'CIS' && d.srcType === 'SO' ? d.srcNo : '', repl:false});
+    F.lines = roReturnable(type, no).filter(x => x.max > 0);
+    drawRO();
+  }
+  function roPreview() {   // FR-11.6 without changing the state
+    let cost = 0, une = 0, acc = 0, ck = 0;
+    F.lines.forEach(l => {
+      const q = +l.qty || 0; if (!q) return; cost += q * l.cost;
+      const r = S.rev[l.key] ? clone(S.rev[l.key]) : null; if (!r) return;
+      const m = revReturn(r, q); une += m.une; acc += m.acc; ck += m.ck;
+    });
+    return {cost, une, acc, ck};
+  }
+  function drawRO() {
+    const ed = S.num.ro.mode === 'editable', pv = roPreview();
+    modal('New Return Order — ' + esc(F.no), err(F.errs) + `
+      <div class="slx-grid">
+        <div class="form-group"><label class="form-label">Return No.</label><input class="form-control ${ed ? '' : 'slx-ro'}" value="${esc(F.no)}" ${ed ? `onchange="SLX.fv('no',this.value)"` : 'readonly'}></div>
+        <div class="form-group" style="grid-column:span 2"><label class="form-label">Source — Customer Items Shipment or Sales Invoice *</label><select class="form-control" onchange="SLX.roLoad(this.value)"><option value="">— Select —</option>${roSources().map(o => `<option value="${o.type}|${o.no}"${o.no === F.srcNo ? ' selected' : ''}>${esc(o.label)}</option>`).join('')}</select>
+          <div class="slx-hint">Shipments, and unlinked invoices that moved stock themselves, with quantity left to return</div></div>
+        <div class="form-group"><label class="form-label">Customer</label><input class="form-control slx-ro" value="${esc(F.customer)}" readonly></div>
+        <div class="form-group"><label class="form-label">Issue Date</label><input class="form-control" type="date" value="${F.date}" onchange="SLX.fv('date',this.value)"></div>
+        <div class="form-group"><label class="form-label">Movement Date</label><input class="form-control" type="date" value="${F.mdate}" onchange="SLX.fv('mdate',this.value)"></div>
+        <div class="form-group"><label class="form-label">Return to location</label><select class="form-control" onchange="SLX.fv('loc',this.value)">${locOpts(F.loc)}</select><div class="slx-hint">Defaults to the source's location — e.g. pick Returns Area to keep returns apart</div></div>
+        <div class="form-group"><label class="form-label">Reason</label><input class="form-control" value="${esc(F.reason)}" placeholder="Optional" onchange="SLX.fv('reason',this.value,1)"></div>
+        ${F.so ? `<div class="form-group" style="grid-column:span 4"><label><input type="checkbox" ${F.repl ? 'checked' : ''} onchange="SLX.fv('repl',this.checked,1)"> <b>Customer expects replacement</b> — the returned quantity becomes shippable again on ${esc(F.so)} and is reserved</label></div>` : ''}
+      </div>
+      ${F.lines.length ? `<table class="slx-t"><thead><tr><th>#</th><th>Item</th><th>Lot</th><th>Expiry</th><th class="n">Returnable Qty</th><th>Return Qty</th><th class="n">Cost / unit</th></tr></thead><tbody>
+      ${F.lines.map((l, x) => { const lot = l.lot && LOT(l.lot); return `<tr><td>${x + 1}</td><td class="slx-ro">${esc(IT(l.item).name)}</td><td>${lot ? esc(lot.no) : '—'}</td><td>${lot ? dd(lot.exp) + ' ' + expChip(lot) : '—'}</td><td class="n">${qf(l.max)}</td>
+        <td><input class="form-control" type="number" min="0" style="width:75px" value="${l.qty}" onchange="SLX.fv('lines.${x}.qty',this.value)"></td><td class="n">${n2(l.cost)}</td></tr>`; }).join('')}</tbody></table>
+      <div class="slx-sec">Journal preview</div>
+      <table class="slx-t slx-je"><thead><tr><th>Account</th><th class="n">Debit</th><th class="n">Credit</th></tr></thead><tbody>
+        <tr><td>${esc(invAcc(F.loc))}</td><td class="n">${n2(pv.cost)}</td><td></td></tr>
+        ${pv.une + pv.acc ? `<tr><td>${esc(SALES)}</td><td class="n">${n2(pv.une + pv.acc)}</td><td></td></tr>` : ''}
+        <tr><td style="padding-left:28px">5000 · Cost of Goods Sold</td><td></td><td class="n">${n2(pv.cost)}</td></tr>
+        ${pv.une ? `<tr><td style="padding-left:28px">${esc(UNEARNED())} (units still invoiced)</td><td></td><td class="n">${n2(pv.une)}</td></tr>` : ''}
+        ${pv.acc ? `<tr><td style="padding-left:28px">${esc(ACCRUED())} (units never invoiced)</td><td></td><td class="n">${n2(pv.acc)}</td></tr>` : ''}</tbody></table>
+      ${pv.ck ? `<div class="slx-hint">${qf(pv.ck)} unit(s) were already credited — no revenue line for them.</div>` : ''}`
+      : '<div class="slx-hint">Select a source document to load the lots shipped on it.</div>'}`,
+      `<button class="btn btn-ghost" onclick="SLX.close()">Cancel</button><button class="btn btn-outline" onclick="SLX.roSave(false)">Save Draft</button><button class="btn btn-primary" onclick="SLX.roSave(true)">${wfFor('ro') ? 'Save &amp; Submit' : 'Save &amp; Approve'}</button>`);
+  }
+  function roSave(approve) {
+    F.errs = [];
+    if (!F.srcNo) F.errs.push('Select a Customer Items Shipment or a Sales Invoice.');
+    F.lines.forEach(l => { if (+l.qty > l.max) F.errs.push(`${IT(l.item).name}${l.lot ? ' · ' + LOT(l.lot).no : ''}: Return quantity exceeds the returnable quantity (${qf(l.max)}).`); });
+    if (F.srcNo && !F.lines.some(l => +l.qty > 0)) F.errs.push('Enter a return quantity.');
+    if (F.errs.length) return drawRO();
+    const doc = {no:takeNo('ro', F.no), srcType:F.srcType, srcNo:F.srcNo, so:F.so, customer:F.customer, date:F.date, mdate:F.mdate, loc:F.loc, repl:F.repl, reason:F.reason, status:'Draft',
+      lines:F.lines.filter(l => +l.qty > 0).map(l => ({key:l.key, item:l.item, lot:l.lot, src:l.src, qty:+l.qty, cost:l.cost}))};
+    S.ros.push(doc); close();
+    if (approve) roApprove(doc.no); else { toast(doc.no + ' saved as draft', 'success'); refresh(); }
+  }
+  function roApprove(no) {
+    const r = RO(no);
+    if (r.status === 'Draft' && wfFor('ro')) { r.status = 'Awaiting approval'; toast(no + ' submitted — stock returns on final approval', 'info'); return refresh(); }
+    let cost = 0, une = 0, acc = 0, ck = 0;
+    r.lines.forEach(l => {
+      const it = IT(l.item), oh = onHandAll(l.item);
+      if (oh + l.qty > 0) it.cost = Math.round(((it.cost * oh) + l.qty * l.cost) / (oh + l.qty) * 10000) / 10000;   // re-average at original cost
+      move(l.item, r.loc, tracked(l.item) && l.lot ? l.lot : null, l.qty, {date:r.mdate, type:'RO', doc:r.no, party:r.customer});
+      cost += l.qty * l.cost;
+      const m = revReturn(rv(l.key, {item:l.item, customer:r.customer}), l.qty); une += m.une; acc += m.acc; ck += m.ck;
+      // source quantities: Returned Qty, and replacement re-opens the line (FR-11.5)
+      if (r.srcType === 'CIS') {
+        const c = CIS(r.srcNo), src = c.srcType === 'SO' ? SO(c.srcNo) : INV(c.srcNo), sl = src.lines[l.src];
+        sl.ret = (sl.ret || 0) + l.qty; if (r.repl) sl.repl = (sl.repl || 0) + l.qty;
+      }
+    });
+    r.status = 'Approved';
+    if (r.repl && r.so) { const s = SO(r.so); if (s.status === 'Closed') s.status = 'Approved'; }
+    postJE(r.no, 'Return order — ' + r.customer, [{acc:invAcc(r.loc), dr:cost}, {acc:SALES, dr:une + acc}, {acc:'5000 · Cost of Goods Sold', cr:cost}, {acc:UNEARNED() + ' (units still invoiced)', cr:une}, {acc:ACCRUED() + ' (units never invoiced)', cr:acc}], r.mdate);
+    toast(no + ' approved — stock back in the original lots' + (r.repl ? ', replacement reserved on ' + r.so : ''), 'success'); refresh(); showJE(no);
+  }
+  function roView(no) {
+    const r = RO(no), inv = r.srcType === 'INV' ? INV(r.srcNo) : (CIS(r.srcNo).srcType === 'INV' ? INV(CIS(r.srcNo).srcNo) : S.invs.find(i => i.so && i.so === r.so));
+    modal('Return Order — ' + esc(no), `
+      <div class="slx-grid"><div><div class="form-label">Customer</div><b>${esc(r.customer)}</b></div><div><div class="form-label">Source</div>${esc(r.srcNo)}${r.so ? ' · ' + esc(r.so) : ''}</div>
+      <div><div class="form-label">Movement date · Location</div>${dd(r.mdate)} · ${esc(LOC(r.loc).name)}</div><div><div class="form-label">Status</div>${stBadge(r.status)} ${r.repl ? '<span class="slx-chip info">Replacement expected</span>' : ''}</div></div>
+      ${r.reason ? `<div class="slx-hint" style="margin-bottom:8px">Reason: ${esc(r.reason)}</div>` : ''}
+      <table class="slx-t"><thead><tr><th>#</th><th>Item</th><th>Lot</th><th>Expiry</th><th class="n">Qty</th><th class="n">Cost / unit</th></tr></thead><tbody>
+      ${r.lines.map((l, x) => { const lot = l.lot && LOT(l.lot); return `<tr><td>${x + 1}</td><td>${esc(IT(l.item).name)}</td><td>${lot ? `<span class="slx-link" onclick="SLX.trace('${lot.id}')">${esc(lot.no)}</span>` : '—'}</td><td>${lot ? dd(lot.exp) + ' ' + expChip(lot) : '—'}</td><td class="n">${qf(l.qty)}</td><td class="n">${n2(l.cost)}</td></tr>`; }).join('')}</tbody></table>
+      ${r.status === 'Approved' ? '<div class="slx-sec">Journal</div>' + jeTable(jeOf(no)) : ''}`,
+      `<button class="btn btn-outline" onclick="showToast('Return note printed','info')">🖨 Print</button>
+       ${r.status !== 'Approved' ? `<button class="btn btn-primary" onclick="SLX.close();SLX.roApprove('${no}')">${r.status === 'Awaiting approval' ? 'Final approval' : 'Approve'}</button>` : ''}
+       ${r.status === 'Approved' && inv ? `<button class="btn btn-primary" onclick="SLX.cnFromRO('${no}','${inv.no}')">Create Credit Note</button>` : ''}`, 'modal-lg');
+  }
+  // FR-11.8: Credit Note linked to the source's invoice, with the returned value pre-filled
+  function cnFromRO(no, invNo) {
+    cnNew(invNo);
+    const r = RO(no);
+    F.lines.forEach(g => { const q = r.lines.filter(l => l.key === g.key).reduce((a, l) => a + l.qty, 0); if (q && g.qty) g.amt = Math.round(Math.min(g.left, g.net / g.qty * q) * 100) / 100; });
+    drawCN();
   }
 
   function renderReturns() {
@@ -9403,16 +9648,28 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
       <div class="slx-hint" style="margin-top:8px">🔔 Daily in-app and email notification sent today to users with “View Product Health Check”.</div></div>`;
   }
 
+  function renderRevTiles() {
+    const dash = document.getElementById('panel-dashboard'); if (!dash) return;
+    let c = document.getElementById('slx-rev');
+    if (!S.enabled) { if (c) c.remove(); return; }
+    if (!c) { c = document.createElement('div'); c.id = 'slx-rev'; c.className = 'card'; const g = dash.querySelector('.stats-grid'); (g || dash.querySelector('.page-header')).after(c); }
+    const recs = Object.values(S.rev), acc = recs.filter(r => r.acc.q > 0), une = recs.filter(r => r.une.q > 0);
+    const av = acc.reduce((a, r) => a + r.acc.v, 0), uv = une.reduce((a, r) => a + r.une.v, 0), vd = acc.filter(r => vatDue(r.accDate)).length;
+    c.innerHTML = `<div class="card-header"><h3>📑 Revenue recognition</h3><span class="slx-hint">Accrued and Unearned Revenue · §7.12</span></div><div class="card-body"><div class="slx-kpi" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+      <div style="cursor:pointer" onclick="SLX.sv('acc')"><b style="color:var(--amber)">SAR ${n2(av)}</b><span>Shipped, not invoiced · ${acc.length} line(s)${vd ? ' · <span style="color:var(--red);font-weight:700">' + vd + ' VAT invoice due</span>' : ''}</span></div>
+      <div style="cursor:pointer" onclick="SLX.sv('une')"><b style="color:var(--blue)">SAR ${n2(uv)}</b><span>Invoiced, not shipped · ${une.length} line(s)</span></div></div></div>`;
+  }
+
   /* ══════════ REPORTS (§10) ══════════ */
   function renderReports() {
     const p = document.getElementById('panel-lot-reports'); if (!p) return;
     const t = S.ui.rtab, tab = (k, l) => `<button class="${t === k ? 'on' : ''}" onclick="SLX.ui('rtab','${k}')">${l}</button>`;
-    const head = `<div class="page-header"><div><div class="breadcrumb"><span onclick="navigate('dashboard')">Home</span> / Reports / <span>Lot &amp; Expiry</span></div><div class="page-title">Lot &amp; Expiry Reports</div><div class="page-subtitle">Expiry Stock · Lot Traceability · Inventory Turnover</div></div>
+    const head = `<div class="page-header"><div><div class="breadcrumb"><span onclick="navigate('dashboard')">Home</span> / Reports / <span>Lot &amp; Expiry</span></div><div class="page-title">Lot &amp; Expiry Reports</div><div class="page-subtitle">Expiry Stock · Lot Traceability · Inventory Turnover · Shipped vs Invoiced</div></div>
       <div class="page-actions"><button class="btn btn-outline btn-sm" onclick="showToast('Exported to Excel (RTL sheet when Arabic)','success')">⬇ Excel</button><button class="btn btn-outline btn-sm" onclick="showToast('PDF exported','success')">⬇ PDF</button></div></div>`;
     if (!S.enabled) { p.innerHTML = head + offState('Lot & Expiry reporting'); return; }
     let body = '';
-    if (t === 'expiry') body = reportExpiry(); else if (t === 'trace') body = reportTrace(); else body = reportTurnover();
-    p.innerHTML = head + `<div class="slx-tabs">${tab('expiry', 'Expiry Stock Report')}${tab('trace', 'Lot Traceability Report')}${tab('turn', 'Inventory Turnover Report')}</div>${body}`;
+    if (t === 'expiry') body = reportExpiry(); else if (t === 'trace') body = reportTrace(); else if (t === 'sv') body = reportSV(); else body = reportTurnover();
+    p.innerHTML = head + `<div class="slx-tabs">${tab('expiry', 'Expiry Stock Report')}${tab('trace', 'Lot Traceability Report')}${tab('turn', 'Inventory Turnover Report')}${tab('sv', 'Shipped vs Invoiced Report')}</div>${body}`;
   }
   function reportExpiry() {
     const u = S.ui, cats = [...new Set(S.items.filter(i => i.track).map(i => i.cat))];
@@ -9433,13 +9690,32 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
       ${rows.map(g => `<tr class="grp"><td colspan="7">${esc(g.i.sku)} — ${esc(g.i.name)}</td></tr>` + g.ls.map(r => `<tr><td style="padding-left:24px"><span class="slx-link" onclick="SLX.trace('${r.l.id}')">${esc(r.l.no)}</span></td><td>${esc(r.x.name)}</td><td>${dd(r.l.exp)}</td><td>${expChip(r.l)}</td><td class="n">${qf(lotQty(r.l, r.x.id))}</td><td class="n">${qf(reserved(g.i.id, r.x.id))}</td><td class="n">${n2(lotQty(r.l, r.x.id) * g.i.cost)}</td></tr>`).join('')).join('') || '<tr><td colspan="7" class="slx-hint">No lots match the filters.</td></tr>'}
       </tbody></table></div></div>`;
   }
-  const docOpen = (d) => /^CIS/.test(d) ? `SLX.cisView('${d}')` : /^VIR/.test(d) ? `SLX.virView('${d}')` : /^INV/.test(d) && INV(d) ? `SLX.invView('${d}')` : /^BILL/.test(d) && BILL(d) && !BILL(d).legacy ? `SLX.billView('${d}')` : /^SO/.test(d) ? `SLX.soView('${d}')` : '';
+  // §10.6 Shipped vs Invoiced — totals tie to the Accrued / Unearned Revenue GL balances
+  function reportSV() {
+    const u = S.ui, tabA = u.svTab === 'acc';
+    const recs = Object.entries(S.rev).filter(([, r]) => (u.svCust === 'ALL' || r.customer === u.svCust) && (tabA ? r.acc.q > 0 : r.une.q > 0));
+    const docsOf = (k, r) => { const [type, no] = k.split(':');
+      if (tabA) return S.cis.filter(c => c.status === 'Approved' && c.srcType === type && c.srcNo === no).map(c => c.no).join(', ');
+      return S.invs.filter(i => (type === 'SO' ? i.so === no : i.no === no)).map(i => i.no).join(', '); };
+    const tot = recs.reduce((a, [, r]) => a + (tabA ? r.acc.v : r.une.v), 0), gl = glBalFor(tabA ? S.accrued : S.unearned);
+    const t2 = (k, l) => `<button class="btn btn-sm ${u.svTab === k ? 'btn-primary' : 'btn-outline'}" onclick="SLX.sv('${k}')">${l}</button>`;
+    return `<div class="card"><div class="filter-bar">${t2('acc', 'Shipped, not invoiced')}${t2('une', 'Invoiced, not shipped')}
+        <select class="filter-select" onchange="SLX.ui('svCust',this.value)"><option value="ALL">All customers</option>${S.customers.map(c => `<option${c.name === u.svCust ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
+        <span class="slx-hint">As of ${dd(TODAY)}</span></div>
+      <div class="card-body"><div class="slx-kpi" style="grid-template-columns:repeat(2,minmax(0,1fr))"><div><b>SAR ${n2(tot)}</b><span>Report total</span></div><div><b>SAR ${n2(gl)}</b><span>${esc(tabA ? ACCRUED() : UNEARNED())} — GL balance${u.svCust === 'ALL' ? (Math.abs(tot - gl) < 0.01 ? ' ✓ matches' : ' ≠ report') : ''}</span></div></div>
+      <table class="slx-t"><thead><tr><th>Customer</th><th>Sales Order</th><th>${tabA ? 'Shipment(s)' : 'Invoice(s)'}</th><th>Item</th><th class="n">Qty</th><th class="n">Value</th><th class="n">Age</th>${tabA ? '<th></th>' : ''}</tr></thead><tbody>
+      ${recs.map(([k, r]) => { const b = tabA ? r.acc : r.une, d = tabA ? r.accDate : (S.invs.find(i => docsOf(k, r).split(', ')[0] === i.no) || {}).date;
+        return `<tr><td>${esc(r.customer || '')}</td><td>${r.so ? `<span class="slx-link" onclick="SLX.soView('${r.so}')">${esc(r.so)}</span>` : '—'}</td><td>${esc(docsOf(k, r) || '—')}</td><td>${esc(IT(r.item).name)}</td><td class="n">${qf(b.q)}</td><td class="n">${n2(b.v)}</td><td class="n">${d ? days(d, TODAY) + ' days' : '—'}</td>${tabA ? `<td>${vatDue(r.accDate) ? vatChip : ''}</td>` : ''}</tr>`; }).join('') || `<tr><td colspan="8" class="slx-hint">Nothing ${tabA ? 'shipped and not invoiced' : 'invoiced and not shipped'}.</td></tr>`}
+      </tbody></table></div></div>`;
+  }
+  const glBalFor = code => { const lbl = accLbl(code); return S.je.reduce((t, j) => t + j.lines.filter(l => l.acc.startsWith(lbl)).reduce((a, l) => a + l.dr - l.cr, 0), 0) * (code === S.unearned ? -1 : 1); };
+  const docOpen = (d) => /^RO-/.test(d) ? `SLX.roView('${d}')` : /^CIS/.test(d) ? `SLX.cisView('${d}')` : /^VIR/.test(d) ? `SLX.virView('${d}')` : /^INV/.test(d) && INV(d) ? `SLX.invView('${d}')` : /^BILL/.test(d) && BILL(d) && !BILL(d).legacy ? `SLX.billView('${d}')` : /^SO/.test(d) ? `SLX.soView('${d}')` : '';
   function reportTrace() {
     const id = S.ui.rLot || (S.lots[0] && S.lots[0].id), l = LOT(id);
     if (!l) return '<div class="slx-hint">No lots yet.</div>';
     const moves = S.ledger.filter(m => m.lot === id).sort((a, b) => a.date.localeCompare(b.date));
     const run = {}; const back = moves.filter(m => m.qty > 0 && ['OPEN', 'VIR', 'BILL', 'ADJ', 'RECLASS'].includes(m.type) && !(m.type === 'TR'));
-    const typeLbl = {OPEN:'Opening', VIR:'Vendor Items Receipt', BILL:'Purchase Invoice', CIS:'Customer Items Shipment', INV:'Sales Invoice', CN:'Credit Note', DN:'Debit Note', TR:'Stock Transfer', ADJ:'Stock Adjustment', RECLASS:'Lot reclass'};
+    const typeLbl = {OPEN:'Opening', VIR:'Vendor Items Receipt', BILL:'Purchase Invoice', CIS:'Customer Items Shipment', INV:'Sales Invoice', CN:'Credit Note', RO:'Return Order', DN:'Debit Note', TR:'Stock Transfer', ADJ:'Stock Adjustment', RECLASS:'Lot reclass'};
     const link = d => docOpen(d) ? `<span class="slx-link" onclick="${docOpen(d)}">${esc(d)}</span>` : esc(d);
     const src = S.virs.find(v => v.lines.some(x => x.lot === id));
     return `<div class="card"><div class="filter-bar"><label class="form-label" style="margin:0">Lot number *</label>
@@ -9485,12 +9761,12 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
   }
 
   /* ══════════ shell: panels, nav, refresh ══════════ */
-  const NEW_PANELS = ['sales-orders', 'shipments', 'settings-inventory', 'lot-reports'];
+  const NEW_PANELS = ['sales-orders', 'shipments', 'return-orders', 'settings-inventory', 'lot-reports'];
   const RENDER = {
-    'sales-orders':renderSO, 'shipments':renderCIS, 'vendor-receipts':renderVIR, 'settings-inventory':renderSettings, 'lot-reports':renderReports,
+    'sales-orders':renderSO, 'shipments':renderCIS, 'return-orders':renderRO, 'vendor-receipts':renderVIR, 'settings-inventory':renderSettings, 'lot-reports':renderReports,
     'purchase-orders':renderPO, 'bills':renderBills, 'items':renderItems, 'warehouses':renderLocations, 'delivery-orders':renderDO,
     'credit-notes':renderCN, 'purchase-returns':renderReturns, 'stock-transfers':renderTransfers, 'stock-adjustments':renderAdjustments,
-    'invoices':renderInvCard, 'dashboard':renderHealth
+    'invoices':renderInvCard, 'dashboard':() => { renderHealth(); renderRevTiles(); }
   };
   function refresh() {
     Object.values(RENDER).forEach(fn => { try { fn(); } catch (e) { console.error('[slx]', e); } });
@@ -9508,7 +9784,7 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
   /* ─── public API for inline handlers ─── */
   window.SLX = {
     close, refresh,
-    fv(path, val, mode) { setPath(F, path, val); if (mode === 1) return; if (mode === 2) return drawItemCard(); ({so:drawSO, cis:drawCIS, vir:drawVIR, bill:drawBill, inv:drawInv, cn:drawCN, ret:drawRet, tr:drawTr, adj:drawAdj}[F.kind] || (() => 0))(); },
+    fv(path, val, mode) { setPath(F, path, val); if (mode === 1) return; if (mode === 2) return drawItemCard(); ({so:drawSO, cis:drawCIS, vir:drawVIR, bill:drawBill, inv:drawInv, cn:drawCN, ro:drawRO, ret:drawRet, tr:drawTr, adj:drawAdj}[F.kind] || (() => 0))(); },
     ui(k, v) { S.ui[k] = v; refresh(); },
     stab(k) { S.ui.stab = k; renderSettings(); },
     perm(k, v) { S.perm[k] = v; refresh(); },
@@ -9540,7 +9816,10 @@ window.addEventListener('DOMContentLoaded', () => QL.init());
     invItem(x, it) { F.req[x].item = it; F.req[x].price = IT(it).price; invFefo(); },
     invQty(x, v) { if (F.so) { F.lines[x].qty = +v || 0; return drawInv(); } F.req[x].qty = +v || 0; invFefo(); },
     invDel(x) { F.req.splice(x, 1); invFefo(); },
-    cnNew, cnLoad, cnSave, retNew, retSave, trNew, trFefo, trSave,
+    cnNew, cnLoad, cnSave, cnFromRO, roNew, roLoad, roSave, roApprove, roView,
+    revAcc(k, v) { S[k] = v; renderSettings(); },
+    sv(t) { S.ui.svTab = t; S.ui.rtab = 'sv'; navigate('lot-reports'); renderReports(); },
+    retNew, retSave, trNew, trFefo, trSave,
     trAdd() { F.req.push({item:'SAN', qty:1}); trFefo(); },
     trDel(x) { F.req.splice(x, 1); trFefo(); },
     adjNew, adjLoad, adjSave,
